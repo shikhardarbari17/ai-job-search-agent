@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node --experimental-strip-types --no-warnings --loader ./tests/_loader.mjs --test tests/_lib/*.test.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.13.0",
