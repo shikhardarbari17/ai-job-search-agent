@@ -381,3 +381,8 @@ async function writeLlmCall(db: DbLike, w: LlmCallWrite): Promise<{ id: number }
   `) as Array<{ id: number }>;
   return rows[0];
 }
+
+// Exported for smoke-test endpoints (smoke-db.ts). Safe to call from any
+// passcode-protected handler. Not called by the UI or by run-background.
+export { readCapAndToday, writeLlmCall };
+
