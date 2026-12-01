@@ -10,7 +10,8 @@
     "test": "node --experimental-strip-types --no-warnings --loader ./tests/_loader.mjs --test tests/_lib/*.test.ts",
     "local-smoke": "node --experimental-strip-types --no-warnings --loader ./tests/_loader.mjs scripts/local/smoke.ts",
     "local-load": "node --experimental-strip-types --no-warnings --loader ./tests/_loader.mjs scripts/local/load_postings.ts",
-    "local-run": "node --experimental-strip-types --no-warnings --loader ./tests/_loader.mjs scripts/local/run.ts"
+    "local-run": "node --experimental-strip-types --no-warnings --loader ./tests/_loader.mjs scripts/local/run.ts",
+    "local-export": "node --experimental-strip-types --no-warnings --loader ./tests/_loader.mjs scripts/local/export_xlsx.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.13.0",
