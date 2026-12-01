@@ -1,7 +1,7 @@
 import Anthropic from "@anthropic-ai/sdk";
 import OpenAI from "openai";
 import { getDb } from "./db.js";
-import { priceFor, estimateCostUsd } from "./models.js";
+import { priceFor, estimateCostUsd, ANTHROPIC_THINKING, OPENAI_REASONING_EFFORT } from "./models.js";
 
 export type Purpose = "fit" | "extract" | "rate";
 export type Provider = "anthropic" | "openai";
@@ -45,6 +45,7 @@ interface Attempt {
   modelReturned: string;
   inputTokens: number;
   outputTokens: number;
+  stopReason: string | null;
   rawResponse: unknown;
 }
 
@@ -104,6 +105,29 @@ export async function call(params: CallParams, deps: LlmDeps = {}): Promise<Call
       rawResponse: null,
     });
     return { kind: "error", error: attempt1.error.slice(0, 300), llmCallId: row.id };
+  }
+
+  // Truncation check: fail immediately (no retry) if the model ran out of tokens.
+  // A retry would truncate again, wasting money.
+  const stopReason1 = attempt1.value.stopReason;
+  if (stopReason1 === "max_tokens" || stopReason1 === "length") {
+    const errMsg = `truncated: stop_reason=${stopReason1}`;
+    const truncCost1 = estimateCostUsd(params.model, attempt1.value.inputTokens, attempt1.value.outputTokens) ?? 0;
+    const row = await writeLlmCall(db, {
+      runId: params.runId ?? null,
+      purpose: params.purpose,
+      provider: params.provider,
+      modelSent: params.model,
+      modelReturned: attempt1.value.modelReturned,
+      promptVersion: params.promptVersion,
+      inputTokens: attempt1.value.inputTokens,
+      outputTokens: attempt1.value.outputTokens,
+      costUsd: truncCost1,
+      ok: false,
+      error: errMsg,
+      rawResponse: attempt1.value.rawResponse,
+    });
+    return { kind: "error", error: errMsg, llmCallId: row.id };
   }
 
   const parsed1 = tryParseJson(attempt1.value.rawText);
@@ -177,6 +201,27 @@ export async function call(params: CallParams, deps: LlmDeps = {}): Promise<Call
       rawResponse: null,
     });
     return { kind: "error", error: attempt2.error.slice(0, 300), llmCallId: row.id };
+  }
+
+  const stopReason2 = attempt2.value.stopReason;
+  if (stopReason2 === "max_tokens" || stopReason2 === "length") {
+    const errMsg = `truncated: stop_reason=${stopReason2}`;
+    const truncCost2 = estimateCostUsd(params.model, attempt2.value.inputTokens, attempt2.value.outputTokens) ?? 0;
+    const row = await writeLlmCall(db, {
+      runId: params.runId ?? null,
+      purpose: params.purpose,
+      provider: params.provider,
+      modelSent: params.model,
+      modelReturned: attempt2.value.modelReturned,
+      promptVersion: params.promptVersion,
+      inputTokens: attempt2.value.inputTokens,
+      outputTokens: attempt2.value.outputTokens,
+      costUsd: truncCost2,
+      ok: false,
+      error: errMsg,
+      rawResponse: attempt2.value.rawResponse,
+    });
+    return { kind: "error", error: errMsg, llmCallId: row.id };
   }
 
   const parsed2 = tryParseJson(attempt2.value.rawText);
@@ -273,11 +318,14 @@ async function callAnthropic(
   ];
 
   // NOTE: temperature / top_p / top_k are intentionally omitted (Rule 3).
+  // thinking: ANTHROPIC_THINKING prevents adaptive thinking from consuming the
+  // entire token budget before producing answer text (stop_reason="max_tokens").
   const response = await client.messages.create({
     model: params.model,
     max_tokens: params.maxOutputTokens ?? 1024,
     system: params.systemPrompt,
     messages,
+    thinking: ANTHROPIC_THINKING,
   });
 
   const rawText = response.content
@@ -290,6 +338,7 @@ async function callAnthropic(
     modelReturned: response.model,
     inputTokens: response.usage.input_tokens,
     outputTokens: response.usage.output_tokens,
+    stopReason: response.stop_reason ?? null,
     rawResponse: response,
   };
 }
@@ -309,10 +358,12 @@ async function callOpenAI(
 
   // NOTE: temperature / top_p / top_k are intentionally omitted (Rule 3,
   // applied to both providers for consistency).
+  // reasoning_effort: "none" disables reasoning to prevent token budget exhaustion.
   const response = await client.chat.completions.create({
     model: params.model,
     messages,
     max_completion_tokens: params.maxOutputTokens ?? 1024,
+    reasoning_effort: OPENAI_REASONING_EFFORT,
   });
 
   const rawText = response.choices[0]?.message?.content ?? "";
@@ -322,6 +373,7 @@ async function callOpenAI(
     modelReturned: response.model,
     inputTokens: response.usage?.prompt_tokens ?? 0,
     outputTokens: response.usage?.completion_tokens ?? 0,
+    stopReason: response.choices[0]?.finish_reason ?? null,
     rawResponse: response,
   };
 }

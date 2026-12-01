@@ -49,3 +49,16 @@ export function estimateCostUsd(model: string, inputTokens: number, outputTokens
   if (!p || p.inputPerMTok == null || p.outputPerMTok == null) return null;
   return (inputTokens / 1_000_000) * p.inputPerMTok + (outputTokens / 1_000_000) * p.outputPerMTok;
 }
+
+// Pinned thinking/reasoning settings sent on every LLM call.
+//
+// claude-haiku-5-5 uses adaptive thinking (effort "medium" by default).
+// Without this, the model consumes the entire token budget on a thinking block
+// and returns stop_reason="max_tokens" before producing any answer text.
+// thinking:{type:"disabled"} is accepted at effort ≤ "high" (default "medium").
+//
+// gpt-6-luna supports reasoning via reasoning_effort. "none" disables reasoning
+// entirely — the lowest/cheapest option — to match the no-thinking behaviour on
+// the Anthropic side. ReasoningEffort = 'none'|'minimal'|'low'|'medium'|'high'|...
+export const ANTHROPIC_THINKING = { type: "disabled" as const };
+export const OPENAI_REASONING_EFFORT = "none" as const;

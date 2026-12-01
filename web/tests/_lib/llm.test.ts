@@ -330,3 +330,131 @@ test("enforceMaxPostingsPerRun clamps requested to the setting", () => {
   assert.equal(enforceMaxPostingsPerRun({}, 999), 999);
   assert.equal(enforceMaxPostingsPerRun({ max_postings_per_run: "0" }, 999), 999);
 });
+
+test("Anthropic request body contains thinking:{type:'disabled'}", async () => {
+  const bodies: Record<string, unknown>[] = [];
+  const anthropic = makeAnthropicMock(
+    bodies,
+    [anthropicResponse('{"score":7,"category":"AI Builder","fit":"ok","red_flag":"None"}')]
+  );
+  const { db } = makeMockDb();
+
+  const res = await call(
+    {
+      purpose: "fit",
+      provider: "anthropic",
+      model: "claude-haiku-5-5",
+      promptVersion: "think001",
+      systemPrompt: "sys",
+      userMessage: "user",
+    },
+    { db, anthropic }
+  );
+
+  assert.equal(res.kind, "ok");
+  assert.equal(bodies.length, 1);
+  assert.deepEqual((bodies[0] as Record<string, unknown>).thinking, { type: "disabled" });
+});
+
+test("OpenAI request body contains reasoning_effort:'none'", async () => {
+  const bodies: Record<string, unknown>[] = [];
+  const openai = makeOpenAIMock(
+    bodies,
+    [openaiResponse('{"ratings":["DO","DO","HELP","NONE","HELP","DO"]}')]
+  );
+  const { db } = makeMockDb();
+
+  const res = await call(
+    {
+      purpose: "rate",
+      provider: "openai",
+      model: "gpt-6-luna",
+      promptVersion: "reason01",
+      systemPrompt: "sys",
+      userMessage: "user",
+    },
+    { db, openai }
+  );
+
+  assert.equal(res.kind, "ok");
+  assert.equal(bodies.length, 1);
+  assert.equal((bodies[0] as Record<string, unknown>).reasoning_effort, "none");
+});
+
+test("Anthropic stop_reason max_tokens returns truncated error without retry", async () => {
+  const bodies: Record<string, unknown>[] = [];
+  const anthropic = makeAnthropicMock(bodies, [
+    {
+      id: "msg_test",
+      type: "message",
+      role: "assistant",
+      model: "claude-haiku-5-5-20260101",
+      stop_reason: "max_tokens",
+      stop_sequence: null,
+      content: [{ type: "thinking", thinking: "..." }],
+      usage: { input_tokens: 120, output_tokens: 256 },
+    },
+  ]);
+  const { db, inserts } = makeMockDb();
+
+  const res = await call(
+    {
+      purpose: "fit",
+      provider: "anthropic",
+      model: "claude-haiku-5-5",
+      promptVersion: "trunc001",
+      systemPrompt: "sys",
+      userMessage: "user",
+    },
+    { db, anthropic }
+  );
+
+  assert.equal(res.kind, "error");
+  if (res.kind === "error") assert.match(res.error, /truncated/);
+  assert.equal(bodies.length, 1, "exactly one API call, no retry");
+  assert.equal(inserts.length, 1, "one failure row written");
+  assert.equal(inserts[0].ok, false);
+  assert.match(inserts[0].error ?? "", /truncated/);
+  assert.match(inserts[0].error ?? "", /max_tokens/);
+});
+
+test("OpenAI finish_reason length returns truncated error without retry", async () => {
+  const bodies: Record<string, unknown>[] = [];
+  const openai = makeOpenAIMock(bodies, [
+    {
+      id: "chatcmpl_test",
+      object: "chat.completion",
+      created: 0,
+      model: "gpt-6-luna-2026",
+      choices: [
+        {
+          index: 0,
+          message: { role: "assistant", content: '{"ratings":["DO' },
+          finish_reason: "length",
+        },
+      ],
+      usage: { prompt_tokens: 120, completion_tokens: 256, total_tokens: 376 },
+    },
+  ]);
+  const { db, inserts } = makeMockDb();
+
+  const res = await call(
+    {
+      purpose: "rate",
+      provider: "openai",
+      model: "gpt-6-luna",
+      promptVersion: "trunc002",
+      systemPrompt: "sys",
+      userMessage: "user",
+    },
+    { db, openai }
+  );
+
+  assert.equal(res.kind, "error");
+  if (res.kind === "error") assert.match(res.error, /truncated/);
+  assert.equal(bodies.length, 1, "exactly one API call, no retry");
+  assert.equal(inserts.length, 1, "one failure row written");
+  assert.equal(inserts[0].ok, false);
+  assert.match(inserts[0].error ?? "", /truncated/);
+  assert.match(inserts[0].error ?? "", /length/);
+});
