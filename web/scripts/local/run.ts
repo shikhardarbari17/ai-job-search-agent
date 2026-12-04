@@ -32,8 +32,15 @@ import {
   rateTasks,
   scoreFit,
   planExposureRun,
+  applyLocationFilter,
+  selectSample,
+  planSameBasisRun,
+  extractUserMsg,
   type PipelinePosting,
   type InputBasis,
+  type SampleablePosting,
+  type LocationFilterMode,
+  type ReferenceSetItem,
 } from "../../netlify/functions/_lib/pipeline.js";
 import { loadPrompt } from "../../netlify/functions/_lib/prompts.js";
 import { MODELS, estimateCostUsd } from "../../netlify/functions/_lib/models.js";
@@ -58,16 +65,34 @@ const profileFileArg = opt("--profile-file");
 const withYes = flag("--yes");
 const forceLarge = flag("--force-large");
 const withStatus = flag("--status");
+const withSamplePreview = flag("--sample-preview");
+const withCompareBases = flag("--compare-bases");
+const sampleArg = opt("--sample");
+const seedArg = opt("--seed");
+const locationFilterArg = opt("--location-filter");
+const sameAsBasisArg = opt("--same-as-basis") as InputBasis | null;
+const minRefTaskSetIdArg = opt("--min-ref-task-set-id");
 
-// --status is read-only and bypasses mode validation.
-if (!withStatus) {
+const seed = seedArg ? Number.parseInt(seedArg, 10) : 42;
+const locationFilter: LocationFilterMode =
+  locationFilterArg && (["canada", "canada_or_remote", "any"] as string[]).includes(locationFilterArg)
+    ? (locationFilterArg as LocationFilterMode)
+    : "canada_or_remote";
+const minRefTaskSetId = minRefTaskSetIdArg ? Number.parseInt(minRefTaskSetIdArg, 10) : 1;
+
+// --status, --sample-preview and --compare-bases are read-only and bypass mode validation.
+if (!withStatus && !withSamplePreview && !withCompareBases) {
   if (!mode || !["fit", "exposure"].includes(mode)) {
     console.error(
       "Usage: --mode fit|exposure\n" +
       "       [--profile <id> | --profile-file <path>]  (fit mode: exactly one required)\n" +
       "       [--basis title|title_500|full]  (exposure mode)\n" +
       "       [--limit N] [--force-large] [--yes]\n" +
-      "       --status  (read-only per-basis counts, no API calls)"
+      "       [--sample stratified] [--seed N] [--location-filter canada|canada_or_remote|any]\n" +
+      "       [--same-as-basis title|title_500|full] [--min-ref-task-set-id N]\n" +
+      "       --status  (read-only per-basis counts, no API calls)\n" +
+      "       --sample-preview  (read-only sampling distribution, no API calls)\n" +
+      "       --compare-bases   (read-only cross-basis agreement stats, no API calls)"
     );
     process.exit(2);
   }
@@ -83,18 +108,36 @@ if (!withStatus) {
     console.error("--profile and --profile-file are mutually exclusive");
     process.exit(2);
   }
+  if (sameAsBasisArg && !["title", "title_500", "full"].includes(sameAsBasisArg)) {
+    console.error("--same-as-basis must be title, title_500, or full");
+    process.exit(2);
+  }
+  if (sampleArg && sameAsBasisArg) {
+    console.error("--sample and --same-as-basis are mutually exclusive");
+    process.exit(2);
+  }
+  if (sameAsBasisArg && mode !== "exposure") {
+    console.error("--same-as-basis only applies to --mode exposure");
+    process.exit(2);
+  }
+  if (minRefTaskSetIdArg && !Number.isFinite(minRefTaskSetId)) {
+    console.error("--min-ref-task-set-id must be an integer");
+    process.exit(2);
+  }
 }
 
 const basis: InputBasis = basisArg ?? "title_500";
+const explicitLimit = limitArg !== null;
 const limit = limitArg ? Number.parseInt(limitArg, 10) : 10;
 const profileIdArg = profileArg ? Number.parseInt(profileArg, 10) : null;
 
-if (!withStatus) {
+if (!withStatus && !withCompareBases) {
   if (!Number.isFinite(limit) || limit <= 0) {
     console.error("--limit must be a positive integer");
     process.exit(2);
   }
-  if (limit > 10 && !forceLarge) {
+  // --sample-preview is read-only: skip the force-large guard.
+  if (!withSamplePreview && limit > 10 && !forceLarge) {
     console.error(`--limit ${limit} exceeds the default safety cap of 10. Add --force-large to proceed.`);
     process.exit(2);
   }
@@ -223,6 +266,64 @@ async function printStatus(db: LocalDb): Promise<void> {
 
 // ── main ──────────────────────────────────────────────────────────────────────
 
+// ── sample preview (--sample-preview) ────────────────────────────────────────
+
+async function runSamplePreview(db: LocalDb): Promise<number> {
+  const all = (await db.sql`
+    SELECT p.id, p.title, p.employer, p.location, p.description_text,
+           p.employer_industry, p.source_key
+    FROM postings p
+    ORDER BY p.id
+  `) as SampleablePosting[];
+
+  const { included, excludedCount } = applyLocationFilter(all, locationFilter);
+  const sample = selectSample(included, { limit, seed });
+
+  const byIndustry = new Map<string, { candidates: number; selected: number }>();
+  for (const p of included) {
+    const key = p.employer_industry ?? "unclassified";
+    if (!byIndustry.has(key)) byIndustry.set(key, { candidates: 0, selected: 0 });
+    byIndustry.get(key)!.candidates++;
+  }
+  for (const p of sample) {
+    const key = p.employer_industry ?? "unclassified";
+    byIndustry.get(key)!.selected++;
+  }
+
+  const bySource = new Map<string, number>();
+  for (const p of sample) bySource.set(p.source_key, (bySource.get(p.source_key) ?? 0) + 1);
+
+  const empCounts = new Map<string, number>();
+  for (const p of sample) {
+    const k = p.employer.toLowerCase().trim();
+    empCounts.set(k, (empCounts.get(k) ?? 0) + 1);
+  }
+
+  console.log(`\nSample preview  limit=${limit}  seed=${seed}  location-filter=${locationFilter}\n`);
+  console.log(line("Total postings in DB", String(all.length)));
+  console.log(line("Excluded by location filter", String(excludedCount)));
+  console.log(line("Candidates after filter", String(included.length)));
+  console.log(line("Selected", String(sample.length)));
+  console.log(line("Distinct employers in sample", String(empCounts.size)));
+  console.log(line("Max from one employer", String(empCounts.size > 0 ? Math.max(...empCounts.values()) : 0)));
+  console.log();
+  console.log("  By industry:");
+  for (const [key, { candidates, selected }] of Array.from(byIndustry.entries()).sort(([a], [b]) => a.localeCompare(b))) {
+    console.log(`    ${key.padEnd(42)} candidates=${String(candidates).padStart(4)}  selected=${selected}`);
+  }
+  console.log();
+  console.log("  By source:");
+  for (const [key, count] of Array.from(bySource.entries()).sort()) {
+    console.log(`    ${key.padEnd(42)} selected=${count}`);
+  }
+  console.log();
+  console.log(`  Selected IDs (${sample.length}): ${sample.map(p => p.id).join(", ")}`);
+
+  return 0;
+}
+
+// ── main ──────────────────────────────────────────────────────────────────────
+
 async function main(): Promise<number> {
   let db: LocalDb;
   try {
@@ -237,8 +338,17 @@ async function main(): Promise<number> {
       await printStatus(db);
       return 0;
     }
+    if (withSamplePreview) {
+      return await runSamplePreview(db);
+    }
+    if (withCompareBases) {
+      return await runCompareBases(db);
+    }
     if (mode === "fit") {
       return await runFit(db);
+    }
+    if (sameAsBasisArg) {
+      return await runSameBasis(db);
     }
     return await runExposure(db);
   } finally {
@@ -329,9 +439,34 @@ async function runExposure(db: LocalDb): Promise<number> {
   const extractPrompt = loadPrompt(extractPromptFile);
   const ratePrompt = loadPrompt("rate.txt");
 
-  const { incomplete, untouched, totalInDb } = await planExposureRun(
+  const { incomplete, untouched: untouchedFromPlan, totalInDb } = await planExposureRun(
     db, basis, extractPrompt.version, ratePrompt.version, limit
   );
+
+  let untouched: PipelinePosting[];
+  let excludedByFilter = 0;
+
+  if (sampleArg === "stratified") {
+    const untouchedCandidates = (await db.sql`
+      SELECT p.id, p.title, p.employer, p.location, p.description_text,
+             p.employer_industry, p.source_key
+      FROM postings p
+      WHERE NOT EXISTS (
+        SELECT 1 FROM task_sets ts
+        WHERE ts.posting_id    = p.id
+          AND ts.input_basis   = ${basis}
+          AND ts.prompt_version = ${extractPrompt.version}
+      )
+      ORDER BY p.id
+    `) as SampleablePosting[];
+
+    const { included, excludedCount } = applyLocationFilter(untouchedCandidates, locationFilter);
+    excludedByFilter = excludedCount;
+    const untouchedSlots = Math.max(0, limit - incomplete.length);
+    untouched = selectSample(included, { limit: untouchedSlots, seed });
+  } else {
+    untouched = untouchedFromPlan;
+  }
 
   // ── cost estimate ──
   // Rough figures: extract ~800 input / 256 output tokens; rate ~400 / 256.
@@ -353,6 +488,10 @@ async function runExposure(db: LocalDb): Promise<number> {
   console.log(line("Rater B", MODELS.raterB));
   console.log(line("Extract prompt", `${extractPrompt.name} @ v${extractPrompt.version}`));
   console.log(line("Rate prompt", `rate.txt @ v${ratePrompt.version}`));
+  if (sampleArg === "stratified") {
+    console.log(line("Sample", `stratified  seed=${seed}  location-filter=${locationFilter}`));
+    console.log(line("Excluded by location filter", String(excludedByFilter)));
+  }
   console.log(line("Total postings in DB", String(totalInDb)));
   console.log(line("Postings needing extraction", `${nExtract} (capped at ${limit})`));
   console.log(line("Postings needing rating only", String(incomplete.length)));
@@ -436,6 +575,290 @@ async function runExposure(db: LocalDb): Promise<number> {
 
   console.log(`\nDone: ${done}/${totalWork} processed, ${errors} errors, today extract+rate cost ~$${costUsd.toFixed(4)}`);
   return errors > 0 ? 1 : 0;
+}
+
+// ── same-as-basis (--same-as-basis) ───────────────────────────────────────────
+
+const EXTRACT_PROMPT_FOR_BASIS: Record<InputBasis, string> = {
+  title:     "extract_title.txt",
+  title_500: "extract_title500.txt",
+  full:      "extract_full.txt",
+};
+const TEXT_CAP_CHARS = 60000;
+
+async function runSameBasis(db: LocalDb): Promise<number> {
+  const refBasis = sameAsBasisArg!;
+  const targetBasis = basis;
+  const refExtract = loadPrompt(EXTRACT_PROMPT_FOR_BASIS[refBasis]);
+  const targetExtract = loadPrompt(EXTRACT_PROMPT_FOR_BASIS[targetBasis]);
+  const ratePrompt = loadPrompt("rate.txt");
+  const raterA = MODELS.raterA;
+  const raterB = MODELS.raterB;
+
+  const rows = (await db.sql`
+    SELECT
+      p.id, p.title, p.employer, p.location, p.description_text,
+      ref_ts.id        AS ref_task_set_id,
+      tgt_ts.id        AS tgt_task_set_id,
+      COALESCE(EXISTS (
+        SELECT 1 FROM exposure_ratings er
+        WHERE er.task_set_id   = tgt_ts.id
+          AND er.rater_model   = ${raterA}
+          AND er.prompt_version = ${ratePrompt.version}
+          AND er.repeat_index  = 1
+      ), false) AS has_rater_a,
+      COALESCE(EXISTS (
+        SELECT 1 FROM exposure_ratings er
+        WHERE er.task_set_id   = tgt_ts.id
+          AND er.rater_model   = ${raterB}
+          AND er.prompt_version = ${ratePrompt.version}
+          AND er.repeat_index  = 1
+      ), false) AS has_rater_b
+    FROM postings p
+    JOIN task_sets ref_ts
+      ON  ref_ts.posting_id    = p.id
+      AND ref_ts.input_basis   = ${refBasis}
+      AND ref_ts.prompt_version = ${refExtract.version}
+    LEFT JOIN task_sets tgt_ts
+      ON  tgt_ts.posting_id    = p.id
+      AND tgt_ts.input_basis   = ${targetBasis}
+      AND tgt_ts.prompt_version = ${targetExtract.version}
+    WHERE ref_ts.id >= ${minRefTaskSetId}
+    ORDER BY p.id
+  `) as Array<{
+    id: number; title: string; employer: string; location: string;
+    description_text: string;
+    ref_task_set_id: number;
+    tgt_task_set_id: number | null;
+    has_rater_a: boolean; has_rater_b: boolean;
+  }>;
+
+  const items: ReferenceSetItem[] = rows.map(r => ({
+    posting: {
+      id: r.id, title: r.title, employer: r.employer,
+      location: r.location, description_text: r.description_text,
+    },
+    tgtTaskSetId: r.tgt_task_set_id,
+    hasRaterA: r.has_rater_a,
+    hasRaterB: r.has_rater_b,
+  }));
+
+  const cap = explicitLimit ? limit : undefined;
+  const plan = planSameBasisRun(items, targetBasis, raterA, raterB, TEXT_CAP_CHARS, cap);
+
+  // ── cost estimate (per-posting text length for target basis) ──
+  let extractCost = 0;
+  let maxExtractTokens = 0;
+  let maxExtractId: number | null = null;
+  for (const p of plan.untouched) {
+    const chars = extractUserMsg(p, targetBasis).length;
+    const inputTokens = Math.ceil(chars / 4);
+    const cost = estimateCostUsd(MODELS.fit, inputTokens, 300) ?? 0;
+    extractCost += cost;
+    if (inputTokens > maxExtractTokens) {
+      maxExtractTokens = inputTokens;
+      maxExtractId = p.id;
+    }
+  }
+  const nRateIncomplete = plan.incomplete.reduce((s, p) => s + p.missingRaters.length, 0);
+  const nRateUntouched  = plan.untouched.length * 2;
+  const nRateA = plan.incomplete.filter(p => p.missingRaters.includes(raterA)).length + plan.untouched.length;
+  const nRateB = plan.incomplete.filter(p => p.missingRaters.includes(raterB)).length + plan.untouched.length;
+  const rateCost =
+    (estimateCostUsd(MODELS.raterA, 400, 256) ?? 0) * nRateA +
+    (estimateCostUsd(MODELS.raterB, 400, 256) ?? 0) * nRateB;
+  const totalCost = extractCost + rateCost;
+  const totalWork = plan.incomplete.length + plan.untouched.length;
+
+  console.log(`Mode: exposure (same-as-basis)`);
+  console.log(line("Reference basis", refBasis));
+  console.log(line("Target basis", targetBasis));
+  console.log(line("Reference extract prompt", `${refExtract.name} @ v${refExtract.version}`));
+  console.log(line("Target extract prompt", `${targetExtract.name} @ v${targetExtract.version}`));
+  console.log(line("Rate prompt", `rate.txt @ v${ratePrompt.version}`));
+  console.log(line("Extract model", MODELS.fit));
+  console.log(line("Rater A", raterA));
+  console.log(line("Rater B", raterB));
+  console.log(line("Min ref task_set id", String(minRefTaskSetId)));
+  console.log(line("Reference postings", String(items.length)));
+  console.log(line("Already complete at target", String(plan.complete.length)));
+  console.log(line("Skipped (>60000 chars)", String(plan.skippedTooLong.length)));
+  if (plan.skippedTooLong.length > 0) {
+    console.log(`    Skipped IDs: ${plan.skippedTooLong.map(p => p.id).join(", ")}`);
+  }
+  console.log(line("Rating only (incomplete)", String(plan.incomplete.length)));
+  if (plan.incomplete.length > 0) {
+    for (const p of plan.incomplete) {
+      console.log(`    [${p.posting.id}] missing: ${p.missingRaters.join(", ")}`);
+    }
+  }
+  console.log(line("Needs extraction", String(plan.untouched.length)));
+  console.log(line("Cap", cap === undefined ? "none" : String(cap)));
+  console.log(line("Largest extract input tokens", maxExtractId !== null ? `${maxExtractTokens} (posting id=${maxExtractId})` : "n/a"));
+  console.log(line("Approx extract cost", `$${extractCost.toFixed(5)} (approximate)`));
+  console.log(line("Approx rate cost", `$${rateCost.toFixed(5)} (approximate)`));
+  console.log(line("Approx total cost", `$${totalCost.toFixed(5)} (approximate)`));
+  console.log(line("Estimated LLM calls",
+    `${plan.untouched.length + nRateIncomplete + nRateUntouched} (${plan.untouched.length} extract + ${nRateIncomplete + nRateUntouched} rate)`));
+
+  if (totalWork === 0) {
+    console.log("Nothing to do.");
+    return 0;
+  }
+  if (!withYes) {
+    console.log("\nRe-run with --yes to proceed.");
+    return 0;
+  }
+
+  let done = 0;
+  let errors = 0;
+
+  for (const { posting, taskSetId } of plan.incomplete) {
+    const rateRes = await rateTasks(db, taskSetId);
+    if (rateRes.kind === "stopped_cap") {
+      console.log(`  stopped_cap: today=$${rateRes.todayCostUsd.toFixed(4)} cap=$${rateRes.dailyCapUsd.toFixed(4)}`);
+      break;
+    }
+    if (rateRes.kind === "error") {
+      console.log(`  [${posting.id}] rate ERROR: ${sanitize(rateRes.error)}`);
+      errors++;
+      continue;
+    }
+    const scores = rateRes.ratings.map(r => `${r.raterModel.split("-")[0]}=${r.score}${r.fromCache ? "©" : ""}`).join(" ");
+    console.log(`  [${posting.id}] ts=${taskSetId} (rating only) ${scores}`);
+    done++;
+  }
+
+  for (const posting of plan.untouched) {
+    const extRes = await extractTasks(db, posting, targetBasis);
+    if (extRes.kind === "stopped_cap") {
+      console.log(`  stopped_cap: today=$${extRes.todayCostUsd.toFixed(4)} cap=$${extRes.dailyCapUsd.toFixed(4)}`);
+      break;
+    }
+    if (extRes.kind === "error") {
+      console.log(`  [${posting.id}] extract ERROR: ${sanitize(extRes.error)}`);
+      errors++;
+      continue;
+    }
+
+    const rateRes = await rateTasks(db, extRes.taskSetId);
+    if (rateRes.kind === "stopped_cap") {
+      console.log(`  stopped_cap: today=$${rateRes.todayCostUsd.toFixed(4)} cap=$${rateRes.dailyCapUsd.toFixed(4)}`);
+      break;
+    }
+    if (rateRes.kind === "error") {
+      console.log(`  [${posting.id}] rate ERROR: ${sanitize(rateRes.error)}`);
+      errors++;
+      continue;
+    }
+
+    const extTag = extRes.fromCache ? "(extract cached)" : "";
+    const scores = rateRes.ratings.map(r => `${r.raterModel.split("-")[0]}=${r.score}${r.fromCache ? "©" : ""}`).join(" ");
+    console.log(`  [${posting.id}] ts=${extRes.taskSetId} ${extTag} ${scores}`);
+    done++;
+  }
+
+  const costRows = (await db.sql`
+    SELECT COALESCE(SUM(cost_usd), 0) AS total
+    FROM llm_calls
+    WHERE created_at >= (date_trunc('day', now() AT TIME ZONE 'America/Toronto')
+                          AT TIME ZONE 'America/Toronto')
+      AND purpose IN ('extract', 'rate')
+  `) as Array<{ total: string }>;
+  const costUsd = Number(costRows[0]?.total ?? 0);
+
+  console.log(`\nDone: ${done}/${totalWork} processed, ${errors} errors, today extract+rate cost ~$${costUsd.toFixed(4)}`);
+  return errors > 0 ? 1 : 0;
+}
+
+// ── compare-bases (--compare-bases) ───────────────────────────────────────────
+
+async function runCompareBases(db: LocalDb): Promise<number> {
+  const titleV = loadPrompt("extract_title.txt").version;
+  const title500V = loadPrompt("extract_title500.txt").version;
+  const fullV = loadPrompt("extract_full.txt").version;
+  const ratePromptVersion = loadPrompt("rate.txt").version;
+  const raterA = MODELS.raterA;
+  const raterB = MODELS.raterB;
+
+  const rows = (await db.sql`
+    SELECT p.id AS posting_id, ts.input_basis, er.rater_model, er.score
+    FROM postings p
+    JOIN task_sets ts        ON ts.posting_id    = p.id
+    JOIN exposure_ratings er ON er.task_set_id   = ts.id
+    WHERE er.prompt_version = ${ratePromptVersion}
+      AND er.repeat_index   = 1
+      AND (
+           (ts.input_basis = 'title'     AND ts.prompt_version = ${titleV})
+        OR (ts.input_basis = 'title_500' AND ts.prompt_version = ${title500V})
+        OR (ts.input_basis = 'full'      AND ts.prompt_version = ${fullV})
+      )
+  `) as Array<{ posting_id: number; input_basis: InputBasis; rater_model: string; score: number }>;
+
+  // posting_id → basis → rater → score
+  const byPosting = new Map<number, Partial<Record<InputBasis, Partial<Record<string, number>>>>>();
+  for (const r of rows) {
+    let b = byPosting.get(r.posting_id);
+    if (!b) { b = {}; byPosting.set(r.posting_id, b); }
+    const perBasis = b[r.input_basis] ?? {};
+    perBasis[r.rater_model] = r.score;
+    b[r.input_basis] = perBasis;
+  }
+
+  const bases: InputBasis[] = ["title", "title_500", "full"];
+  const raters: Array<{ model: string; label: string }> = [
+    { model: raterA, label: "Claude" },
+    { model: raterB, label: "OpenAI" },
+  ];
+
+  const complete: Array<{ id: number; scores: Record<InputBasis, Record<string, number>> }> = [];
+  for (const [id, data] of byPosting) {
+    let hasAll = true;
+    const scores: Record<string, Record<string, number>> = {};
+    for (const b of bases) {
+      const raterMap = data[b];
+      if (!raterMap) { hasAll = false; break; }
+      scores[b] = {};
+      for (const { model } of raters) {
+        if (raterMap[model] === undefined) { hasAll = false; break; }
+        scores[b][model] = raterMap[model]!;
+      }
+      if (!hasAll) break;
+    }
+    if (hasAll) complete.push({ id, scores: scores as Record<InputBasis, Record<string, number>> });
+  }
+
+  console.log(`Compare bases  (rate prompt v${ratePromptVersion})\n`);
+  console.log(line("Postings rated at all three bases", String(complete.length)));
+
+  if (complete.length === 0) {
+    return 0;
+  }
+
+  const pairs: Array<[InputBasis, InputBasis]> = [
+    ["title", "title_500"],
+    ["title", "full"],
+    ["title_500", "full"],
+  ];
+
+  for (const [b1, b2] of pairs) {
+    console.log(`\n  ${b1} vs ${b2}:`);
+    for (const { model, label } of raters) {
+      let identical = 0;
+      let sumAbsDiff = 0;
+      for (const c of complete) {
+        const s1 = c.scores[b1][model];
+        const s2 = c.scores[b2][model];
+        if (s1 === s2) identical++;
+        sumAbsDiff += Math.abs(s1 - s2);
+      }
+      const pctIdentical = (identical / complete.length) * 100;
+      const meanAbsDiff = sumAbsDiff / complete.length;
+      console.log(`    ${label.padEnd(8)} identical=${pctIdentical.toFixed(1)}%  mean_abs_diff=${meanAbsDiff.toFixed(2)}`);
+    }
+  }
+
+  return 0;
 }
 
 process.exit(await main());

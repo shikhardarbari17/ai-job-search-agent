@@ -94,7 +94,7 @@ const PROMPT_FOR_BASIS: Record<InputBasis, string> = {
   full:      "extract_full.txt",
 };
 
-function extractUserMsg(posting: PipelinePosting, basis: InputBasis): string {
+export function extractUserMsg(posting: PipelinePosting, basis: InputBasis): string {
   if (basis === "title") return `Title: ${posting.title}`;
   const clean = cleanDesc(posting.description_text);
   // title_500: 500 chars of CLEANED text, not of raw HTML
@@ -454,4 +454,234 @@ export async function planExposureRun(
   `) as PipelinePosting[];
 
   return { incomplete, untouched, totalInDb: total[0]?.n ?? 0 };
+}
+
+// ── location filtering ────────────────────────────────────────────────────────
+
+export type LocationFilterMode = "canada" | "canada_or_remote" | "any";
+
+export interface SampleablePosting extends PipelinePosting {
+  employer_industry: string | null;
+  source_key: string;
+}
+
+const CA_PROVINCE_SET = new Set([
+  "ON", "BC", "AB", "QC", "MB", "SK", "NS", "NB", "NL", "PE", "YT", "NT", "NU",
+]);
+
+const CA_CITIES = [
+  "Toronto", "Vancouver", "Calgary", "Edmonton", "Ottawa",
+  "Montréal", "Montreal", "Winnipeg", "Halifax", "Victoria",
+  "Saskatoon", "Regina", "Fredericton", "Charlottetown",
+  "Whitehorse", "Yellowknife", "Iqaluit",
+];
+
+function isCanadaLocation(loc: string): boolean {
+  if (!loc) return false;
+  for (const tok of loc.split(/[\s,/|()\-]+/)) {
+    if (CA_PROVINCE_SET.has(tok.toUpperCase())) return true;
+  }
+  if (/\bCanada\b/i.test(loc) && !/\b(?:United States|USA)\b/i.test(loc)) return true;
+  for (const city of CA_CITIES) {
+    if (loc.includes(city)) return true;
+  }
+  return false;
+}
+
+export function applyLocationFilter(
+  postings: SampleablePosting[],
+  mode: LocationFilterMode,
+): { included: SampleablePosting[]; excludedCount: number } {
+  if (mode === "any") return { included: postings.slice(), excludedCount: 0 };
+  const test =
+    mode === "canada"
+      ? (loc: string) => isCanadaLocation(loc)
+      : (loc: string) => isCanadaLocation(loc) || /\bCanada\b/i.test(loc);
+  const included = postings.filter(p => test(p.location ?? ""));
+  return { included, excludedCount: postings.length - included.length };
+}
+
+// ── stratified sampling ───────────────────────────────────────────────────────
+
+function mulberry32(seed: number): () => number {
+  let s = seed >>> 0;
+  return () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) >>> 0;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function seededShuffle<T>(arr: T[], rand: () => number): T[] {
+  const a = arr.slice();
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(rand() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+// Hamilton's largest-remainder method: proportional allocation with min per group.
+function hamiltonAlloc(
+  groups: Array<{ key: string; count: number }>,
+  total: number,
+  minPer: number,
+): Map<string, number> {
+  const eligible = groups.filter(g => g.count >= minPer);
+  if (eligible.length === 0 || total <= 0) return new Map();
+
+  const minNeeded = eligible.length * minPer;
+  if (total < minNeeded) {
+    // Can't meet minimum for all; give minPer to as many as fit (largest first).
+    const sorted = eligible.slice().sort((a, b) => b.count - a.count);
+    const nGroups = Math.floor(total / minPer);
+    const result = new Map<string, number>();
+    for (let i = 0; i < nGroups; i++) result.set(sorted[i].key, minPer);
+    return result;
+  }
+
+  const totalCount = eligible.reduce((s, g) => s + g.count, 0);
+  const extra = total - minNeeded;
+
+  const work = eligible.map(g => {
+    const quota = (g.count / totalCount) * extra;
+    return { key: g.key, count: g.count, alloc: minPer + Math.floor(quota), rem: quota - Math.floor(quota) };
+  });
+
+  const toDistribute = total - work.reduce((s, w) => s + w.alloc, 0);
+  work.sort((a, b) => b.rem - a.rem);
+  for (let i = 0; i < toDistribute && i < work.length; i++) work[i].alloc++;
+
+  const result = new Map<string, number>();
+  for (const w of work) result.set(w.key, Math.min(w.alloc, w.count));
+  return result;
+}
+
+export function selectSample(
+  candidates: SampleablePosting[],
+  opts: { limit: number; seed?: number; maxPerEmployer?: number },
+): SampleablePosting[] {
+  const { limit, seed = 42, maxPerEmployer = 3 } = opts;
+  if (candidates.length === 0 || limit <= 0) return [];
+
+  const rand = mulberry32(seed);
+
+  // Group by employer_industry (null → "unclassified").
+  const industryMap = new Map<string, SampleablePosting[]>();
+  for (const p of candidates) {
+    const key = p.employer_industry ?? "unclassified";
+    if (!industryMap.has(key)) industryMap.set(key, []);
+    industryMap.get(key)!.push(p);
+  }
+
+  const groups = Array.from(industryMap.keys()).map(key => ({
+    key,
+    count: industryMap.get(key)!.length,
+  }));
+  const alloc = hamiltonAlloc(groups, limit, 2);
+
+  const selected: SampleablePosting[] = [];
+
+  for (const [key, posts] of industryMap) {
+    const target = alloc.get(key) ?? 0;
+    if (target === 0) continue;
+
+    const shuffled = seededShuffle(posts, rand);
+    const empCount = new Map<string, number>();
+    const groupPicks: SampleablePosting[] = [];
+
+    for (const p of shuffled) {
+      if (groupPicks.length >= target) break;
+      const empKey = p.employer.toLowerCase().trim();
+      const c = empCount.get(empKey) ?? 0;
+      if (c >= maxPerEmployer) continue;
+      empCount.set(empKey, c + 1);
+      groupPicks.push(p);
+    }
+
+    selected.push(...groupPicks);
+  }
+
+  return selected;
+}
+
+// ── same-as-basis selection ───────────────────────────────────────────────────
+//
+// RQ2 needs the SAME postings rated under all three input bases. The reference
+// basis selects which postings are in scope (those already extracted at that
+// basis). For the target basis we split them into:
+//   - complete       : already fully rated at target basis (skip)
+//   - incomplete     : task_set exists at target basis, missing at least one rater
+//   - untouched      : no task_set at target basis yet (needs extraction + rating)
+//   - skippedTooLong : target basis would send > textCapChars of cleaned text
+// Processing order is incomplete first, then untouched, up to `limit` (cap).
+
+export interface ReferenceSetItem {
+  posting: PipelinePosting;
+  tgtTaskSetId: number | null;
+  hasRaterA: boolean;
+  hasRaterB: boolean;
+}
+
+export interface SameBasisPlan {
+  incomplete: IncompleteExposurePosting[];
+  untouched: PipelinePosting[];
+  complete: PipelinePosting[];
+  skippedTooLong: PipelinePosting[];
+}
+
+export function planSameBasisRun(
+  items: ReferenceSetItem[],
+  targetBasis: InputBasis,
+  raterA: string,
+  raterB: string,
+  textCapChars: number,
+  limit?: number,
+): SameBasisPlan {
+  const complete: PipelinePosting[] = [];
+  const skippedTooLong: PipelinePosting[] = [];
+  const incomplete: IncompleteExposurePosting[] = [];
+  const untouched: PipelinePosting[] = [];
+
+  for (const item of items) {
+    const { posting, tgtTaskSetId, hasRaterA, hasRaterB } = item;
+
+    if (tgtTaskSetId !== null && hasRaterA && hasRaterB) {
+      complete.push(posting);
+      continue;
+    }
+
+    // Only `full` basis sends the whole cleaned description; title/title_500
+    // cap the input size before we ever reach the LLM.
+    if (targetBasis === "full") {
+      const cleaned = cleanDesc(posting.description_text);
+      if (cleaned.length > textCapChars) {
+        skippedTooLong.push(posting);
+        continue;
+      }
+    }
+
+    if (tgtTaskSetId !== null) {
+      const missing: string[] = [];
+      if (!hasRaterA) missing.push(raterA);
+      if (!hasRaterB) missing.push(raterB);
+      incomplete.push({ posting, taskSetId: tgtTaskSetId, missingRaters: missing });
+    } else {
+      untouched.push(posting);
+    }
+  }
+
+  if (limit !== undefined) {
+    const incTake = Math.min(incomplete.length, limit);
+    const untTake = Math.max(0, limit - incTake);
+    return {
+      incomplete: incomplete.slice(0, incTake),
+      untouched: untouched.slice(0, untTake),
+      complete,
+      skippedTooLong,
+    };
+  }
+
+  return { incomplete, untouched, complete, skippedTooLong };
 }
