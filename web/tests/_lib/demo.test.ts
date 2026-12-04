@@ -24,7 +24,7 @@ import {
   type DemoTaskSetRow,
   type Label,
 } from "../../netlify/functions/_lib/demo_data.js";
-import { PAGE_JS, assertSafePage, renderDemoHtml } from "../../scripts/local/build_demo.js";
+import { PAGE_JS, PAGE_TEXT_JS, assertSafePage, renderDemoHtml } from "../../scripts/local/build_demo.js";
 import type { InputBasis } from "../../netlify/functions/_lib/pipeline.js";
 
 // ── fixtures ──────────────────────────────────────────────────────────────────
@@ -58,6 +58,7 @@ interface PSpec {
   scores?: Partial<Record<InputBasis, [number, number]>>;
   labels?: Partial<Record<InputBasis, [Label[], Label[]]>>;
   t500Id?: number;
+  source?: string;
   omitBasis?: InputBasis;
   omitRaterB?: InputBasis;
   badScore?: InputBasis;
@@ -86,6 +87,7 @@ function makeRows(specs: PSpec[]) {
       employer: `Employer ${s.id}`,
       employer_industry: s.industry === undefined ? "Retail" : s.industry,
       description_text: s.desc ?? `Description for job ${s.id}.`,
+      source_key: s.source ?? "research_import",
     });
     for (const b of BASES) {
       if (b === s.omitBasis) continue;
@@ -484,5 +486,191 @@ test("page script: empty data shows screen 1 only, no errors", () => {
   assert.equal(page.el("badge").textContent, "Data check passed");
   assert.match(page.el("s1-headline").textContent, /No complete postings/);
   assert.equal(page.el("scr-2").hidden, true);
+  assert.equal(page.errors.length, 0);
+});
+
+// ── ticket 7b: source line, takeaways, screen 5 cycle ────────────────────────
+
+// Evaluate the page's pure text helpers on their own (test-only).
+function textHelpers() {
+  return new Function(PAGE_TEXT_JS + "\nreturn { sourceText: sourceText, takeawayS2: takeawayS2, takeawayS3: takeawayS3, takeawayS4: takeawayS4, takeawayS5: takeawayS5, takeawayS6: takeawayS6, s5BasisAt: s5BasisAt };")() as {
+    sourceText: (p: Array<{ sourceKey: string }>) => string;
+    takeawayS2: (x: { a: Label[]; b: Label[] }, ra: { label: string }, rb: { label: string }) => string;
+    takeawayS3: (x: { a: Label[]; b: Label[] }) => string;
+    takeawayS4: (r: Record<string, number | null>) => string;
+    takeawayS5: (r: Record<string, number | null>) => string;
+    takeawayS6: (n: number) => string;
+    s5BasisAt: (t: number, dur: number) => string;
+  };
+}
+
+test("source line: counts by source_key, known keys first, unknown key shown raw", () => {
+  const h = textHelpers();
+  const ps = [
+    ...Array(55).fill({ sourceKey: "research_import" }),
+    ...Array(5).fill({ sourceKey: "workday_import" }),
+  ];
+  assert.equal(h.sourceText(ps),
+    "60 job postings from employer career pages: 55 from a hand-collected set of company career pages (source research_import), " +
+    "5 from Workday job boards (source workday_import).");
+  // unknown key, given first, still listed after the known ones; zero-count known keys are left out
+  assert.equal(h.sourceText([{ sourceKey: "mystery_feed" }, { sourceKey: "workday_import" }, { sourceKey: "mystery_feed" }]),
+    "3 job postings from employer career pages: 1 from Workday job boards (source workday_import), 2 from source mystery_feed.");
+  assert.equal(h.sourceText([]), "0 job postings from employer career pages.");
+});
+
+test("source_key is read into the embedded data", () => {
+  const rows = makeRows([{ id: 1 }, { id: 2, source: "workday_import" }]);
+  const { data } = buildDemoData(rows, OPTS);
+  assert.deepEqual(data.postings.map(p => p.sourceKey), ["research_import", "workday_import"]);
+});
+
+test("takeaway strings: plain sentences built from the numbers", () => {
+  const h = textHelpers();
+  const x = { a: ["DO", "DO", "HELP", "NONE", "NONE", "DO"] as Label[], b: ["DO", "HELP", "HELP", "NONE", "DO", "NONE"] as Label[] };
+  // same on tasks 1, 3, 4 -> 3 of 6 ; A = 2+2+1+0+0+2 = 7, B = 2+1+1+0+2+0 = 6
+  assert.equal(h.takeawayS2(x, RA, RB),
+    "On this posting the two models gave the same label to 3 of 6 tasks. Score gap: 1 point out of 12 (Claude 7, OpenAI 6).");
+  assert.equal(h.takeawayS3(x), "Score gap: 1 point out of 12. The two models gave different labels on 3 of 6 tasks.");
+  const R = {
+    n: 60, "title_500.agree": 250, "title_500.total": 360, "title_500.pctSame": 250 / 360 * 100, "title_500.equalTotals": 12,
+    "title.pctSame": 50, "title.kappa": 0.25, "full.pctSame": 75, "full.kappa": null,
+    "title_500.kappa": 0.5,
+  };
+  assert.equal(h.takeawayS4(R),
+    "At title + first 500 characters, the two models gave the same label to 250 of 360 tasks (69.4%) and the same total score to 12 of 60 postings.");
+  assert.equal(h.takeawayS5(R),
+    "Same label, by setting: title only 50.0% (Cohen's kappa 0.25); title + first 500 characters 69.4% (Cohen's kappa 0.50); full text 75.0% (Cohen's kappa n/a).");
+  assert.equal(h.takeawayS3({ a: ["DO", "DO", "DO", "DO", "DO", "DO"], b: ["NONE", "NONE", "NONE", "NONE", "NONE", "NONE"] }),
+    "Score gap: 12 points out of 12. The two models gave different labels on 6 of 6 tasks.");
+  assert.equal(h.takeawayS6(540), "540 stored call records are linked to the ratings on this page.");
+  assert.equal(h.takeawayS6(1), "1 stored call record is linked to the ratings on this page.");
+});
+
+test("screen 5 cycle: three equal parts of the screen time", () => {
+  const h = textHelpers();
+  const d = 40;
+  assert.equal(h.s5BasisAt(0, d), "title");
+  assert.equal(h.s5BasisAt(13.25, d), "title");
+  assert.equal(h.s5BasisAt(13.5, d), "title_500");
+  assert.equal(h.s5BasisAt(26.5, d), "title_500");
+  assert.equal(h.s5BasisAt(26.75, d), "full");
+  assert.equal(h.s5BasisAt(40, d), "full");
+  assert.equal(h.s5BasisAt(-1, d), "title");
+});
+
+function pressed(page: ReturnType<typeof runPage>): string | undefined {
+  return ["title", "title_500", "full"].find(b => page.el("s5-btn-" + b).getAttribute("aria-pressed") === "true");
+}
+
+test("page script: screen 5 cycles during auto-play; click, pause and recording mode stop it", () => {
+  // Auto-play: screen 5 starts at 25+45+35+45 = 150 s = 600 ticks of 0.25 s.
+  let page = runPage(renderDemoHtml(variedData()));
+  page.tick(600);
+  assert.equal(page.onScreen(), "scr-5");
+  assert.equal(pressed(page), "title");
+  page.tick(56);                                        // 14 s in
+  assert.equal(pressed(page), "title_500");
+  page.tick(56);                                        // 28 s in
+  assert.equal(pressed(page), "full");
+
+  // A click stops the cycling.
+  page = runPage(renderDemoHtml(variedData()));
+  page.tick(600);
+  page.el("s5-btn-full").fire("click");
+  page.tick(100);                                       // 25 s in, still on screen 5
+  assert.equal(page.onScreen(), "scr-5");
+  assert.equal(pressed(page), "full");
+
+  // Paused: no cycling.
+  page = runPage(renderDemoHtml(variedData()));
+  page.tick(600);
+  page.el("btn-play").fire("click");
+  assert.equal(page.el("btn-play").textContent, "Play");
+  page.tick(200);
+  assert.equal(page.onScreen(), "scr-5");
+  assert.equal(pressed(page), "title");
+
+  // Recording mode: no cycling (manual navigation to screen 5).
+  page = runPage(renderDemoHtml(variedData()));
+  page.el("btn-rec").fire("click");
+  for (let i = 0; i < 4; i++) page.key("ArrowRight");
+  assert.equal(page.onScreen(), "scr-5");
+  page.tick(200);
+  assert.equal(pressed(page), "title");
+  assert.equal(page.errors.length, 0);
+});
+
+test("page script: source line, why-paragraph, takeaways and industry caption on the page", () => {
+  const data = variedData();
+  data.postings[0].sourceKey = "workday_import";
+  data.postings[1].sourceKey = "other_feed";
+  const html = renderDemoHtml(data);
+  assert.ok(html.includes("A job-search tool can ask an AI how much of a job's day-to-day tasks AI could do. Before trusting that number, we check whether two different AI models give the same answer when shown the same job. This page replays stored answers; nothing here calls an AI."));
+  assert.ok(html.includes("Groups are small and no significance test was run, so these differences should not be read as real effects."));
+  assert.ok(!html.includes("company career pages."), "old screen 1 text is gone");
+  const page = runPage(html);
+  assert.equal(page.el("badge").textContent, "Data check passed");
+  assert.equal(page.el("s1-setup").children[0].textContent,
+    "8 job postings from employer career pages: 6 from a hand-collected set of company career pages (source research_import), " +
+    "1 from Workday job boards (source workday_import), 1 from source other_feed.");
+  const med = data.postings.find(p => p.id === data.metrics.medianId)!.bases.title_500;
+  const big = data.postings.find(p => p.id === data.metrics.biggestId)!.bases.title_500;
+  const h = textHelpers();
+  assert.equal(page.el("s2-take").textContent, h.takeawayS2(med, RA, RB));
+  assert.equal(page.el("s3-take").textContent, h.takeawayS3(big));
+  const m = data.metrics.perBasis;
+  assert.match(page.el("s4-take").textContent, new RegExp(`same label to ${m.title_500.agree} of ${m.title_500.total} tasks .* same total score to ${m.title_500.equalTotals} of 8 postings\\.$`));
+  for (const b of ["title", "title_500", "full"] as const) {
+    assert.ok(page.el("s5-take").textContent.includes(`${m[b].pctSame!.toFixed(1)}% (Cohen's kappa ${m[b].kappa!.toFixed(2)})`));
+  }
+  assert.equal(page.el("s6-take").textContent, `${data.calls.length} stored call records are linked to the ratings on this page.`);
+  assert.equal(page.errors.length, 0);
+});
+
+// ── ticket 7d: screen 6 order and bar labels ─────────────────────────────────
+
+test("screen 6 markup: Limits, then call log, then prompt-version note, then takeaway; no two-column grid", () => {
+  const html = renderDemoHtml(variedData());
+  const sec = /<section class="screen" id="scr-6"[\s\S]*?<\/section>/.exec(html)![0];
+  const at = (s: string) => { const i = sec.indexOf(s); assert.ok(i >= 0, `missing ${s}`); return i; };
+  const limits = at('id="s6-limits-block"'), log = at('id="s6-log-block"'), ver = at('id="s6-versions"'), take = at('id="s6-take"');
+  assert.ok(limits < log && log < ver && ver < take, "order: limits, call log, versions, takeaway");
+  // the limits list is inside the limits block; the ticker and cost are inside the log block
+  assert.ok(limits < at('id="s6-limits"') && at('id="s6-limits"') < log);
+  for (const id of ["s6-sum", "s6-ticker", "s6-count", "s6-cost"]) assert.ok(log < at(`id="${id}"`) && at(`id="${id}"`) < ver, id);
+  assert.ok(!sec.includes('class="cols"'), "screen 6 is a single column");
+  // the version note is outside both panels: it closes after the log panel's </div>
+  assert.ok(sec.slice(log, sec.lastIndexOf("<p", ver)).trimEnd().endsWith("</div>"));
+  // grid columns may shrink below their contents' no-wrap width (the original cause)
+  assert.ok(html.includes(".cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr)"));
+  assert.ok(html.includes(".cols>*{min-width:0}"));
+});
+
+test("page script: screen 6 still fills all three blocks", () => {
+  const page = runPage(renderDemoHtml(variedData()));
+  for (let i = 0; i < 5; i++) page.key("ArrowRight");
+  assert.equal(page.onScreen(), "scr-6");
+  assert.equal(page.el("s6-limits").children.length, 9);
+  assert.ok(page.el("s6-ticker").children.length > 0);
+  assert.match(page.el("s6-versions").textContent, /^Prompt versions/);
+  assert.equal(page.errors.length, 0);
+});
+
+test("page script: a bar label that does not fit its segment is hidden, one that fits stays", () => {
+  const page = runPage(renderDemoHtml(variedData()));
+  const segs: FakeEl[] = [];
+  for (const row of page.el("s4-bars").children) for (const seg of row.children[1].children) segs.push(seg);
+  const labelled = segs.filter(s => s.children.length === 1);
+  assert.ok(labelled.length >= 2, "fixture has at least two labelled segments");
+  const [tight, roomy] = labelled;
+  Object.assign(tight, { clientWidth: 40 }); Object.assign(tight.children[0], { offsetWidth: 60 });
+  Object.assign(roomy, { clientWidth: 200 }); Object.assign(roomy.children[0], { offsetWidth: 60 });
+  for (let i = 0; i < 3; i++) page.key("ArrowRight");
+  assert.equal(page.onScreen(), "scr-4");
+  assert.equal(tight.children[0].hidden, true);
+  assert.equal(roomy.children[0].hidden, false);
+  // the percentages stay in the text line under each bar
+  for (const row of page.el("s4-bars").children) assert.match(row.children[2].textContent, /^DO [\d.]+% +· +HELP [\d.]+% +· +NONE [\d.]+%$/);
   assert.equal(page.errors.length, 0);
 });

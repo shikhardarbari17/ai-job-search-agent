@@ -36,7 +36,7 @@ export async function readDemoRows(db: DbLike, opts: DemoOptions) {
   const B = opts.raterB.model;
 
   const postings = (await db.sql`
-    SELECT p.id, p.title, p.employer, p.employer_industry, p.description_text
+    SELECT p.id, p.title, p.employer, p.employer_industry, p.description_text, p.source_key
     FROM postings p
     WHERE EXISTS (
       SELECT 1 FROM task_sets t5
@@ -124,7 +124,8 @@ h3{font-size:1em;margin:0 0 .6em}
 .sub,.muted{color:var(--muted)}
 .small{font-size:.85em}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:1em 1.2em;margin-bottom:1em}
-.cols{display:grid;grid-template-columns:1fr 1fr;gap:1em}
+.cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:1em}
+.cols>*{min-width:0}
 @media (max-width:900px){.cols{grid-template-columns:1fr}}
 .cap{color:var(--muted);font-size:.85em;border-left:3px solid var(--line);padding-left:.7em;margin:.8em 0 0}
 body.nocap .cap{display:none}
@@ -168,6 +169,7 @@ tr.sel td{background:rgba(88,166,255,.16)}
 .barname{font-weight:600;margin-bottom:.25em}
 .bar{display:flex;height:26px;border-radius:6px;overflow:hidden;background:var(--panel2)}
 .seg{display:flex;align-items:center;justify-content:center;font-size:.75em;font-weight:700;white-space:nowrap;overflow:hidden}
+.seglab{padding:0 .3em}
 .seg-DO{background:var(--do);color:#1b1100}
 .seg-HELP{background:var(--help);color:#03142b}
 .seg-NONE{background:repeating-linear-gradient(45deg,#3a424d,#3a424d 6px,#2f3640 6px,#2f3640 12px);color:#e6edf3}
@@ -191,7 +193,9 @@ tr.sel td{background:rgba(88,166,255,.16)}
 .ticker{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.78em;background:#0a0e13;border:1px solid var(--line);border-radius:8px;padding:.6em .8em;height:17em;overflow:hidden}
 .tick{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#9fb3c8;padding:.08em 0}
 .tick.new{color:var(--text)}
+.limits{max-width:46em;margin:0;padding-left:1.3em}
 .limits li{margin:.35em 0}
+.versions{margin:.2em 0 0;max-width:60em}
 .controls{display:flex;flex-wrap:wrap;gap:.5em;align-items:center;padding:.7em 1.5em;border-top:1px solid var(--line);background:var(--panel)}
 .controls button,.meter-head button{background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:.45em .9em;font:inherit;font-size:.9em;cursor:pointer}
 .controls button:disabled{opacity:.45;cursor:not-allowed}
@@ -201,6 +205,11 @@ button:focus-visible{outline:2px solid var(--help);outline-offset:2px}
 .dots button.on{background:var(--help);color:#03142b;font-weight:700;border-color:var(--help)}
 .prog{flex:1;min-width:6em;height:4px;background:var(--panel2);border-radius:2px;overflow:hidden}
 .prog-bar{height:100%;width:0;background:var(--help)}
+.why{background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--b);border-radius:8px;padding:.7em 1em;margin:0 0 1em;max-width:52em}
+.why strong{display:block;font-size:.75em;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin-bottom:.2em}
+.takeaway{background:var(--panel2);border:1px solid var(--line);border-left:4px solid var(--help);border-radius:8px;padding:.7em 1em;margin:1em 0 0}
+.takeaway .tk{display:block;font-size:.75em;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin-bottom:.2em}
+.takeaway p{margin:0;font-weight:600}
 .foot{padding:.5em 1.5em;font-size:.8em;color:var(--muted);border-top:1px solid var(--line);display:flex;justify-content:space-between;gap:1em}
 `;
 
@@ -215,6 +224,7 @@ const BODY = `
 <main>
 <section class="screen" id="scr-1" aria-labelledby="h-1">
   <h2 id="h-1"><span class="step">1</span>The question</h2>
+  <p class="why" id="s1-why"><strong>Why this matters</strong>A job-search tool can ask an AI how much of a job's day-to-day tasks AI could do. Before trusting that number, we check whether two different AI models give the same answer when shown the same job. This page replays stored answers; nothing here calls an AI.</p>
   <p class="big">Do two AI models agree on how exposed a job's tasks are to AI?</p>
   <div class="cols">
     <div class="panel"><h3>The setup</h3><ol class="setup" id="s1-setup"></ol></div>
@@ -244,6 +254,7 @@ const BODY = `
     </div>
   </div>
   <aside class="insp" id="s2-insp" aria-live="polite"></aside>
+  <div class="takeaway"><span class="tk">Takeaway</span><p id="s2-take"></p></div>
 </section>
 
 <section class="screen" id="scr-3" aria-labelledby="h-3">
@@ -262,6 +273,7 @@ const BODY = `
       <p class="muted small" id="s3-tie"></p>
     </div>
   </div>
+  <div class="takeaway"><span class="tk">Takeaway</span><p id="s3-take"></p></div>
 </section>
 
 <section class="screen" id="scr-4" aria-labelledby="h-4">
@@ -279,8 +291,9 @@ const BODY = `
       <p class="cap">Each bar splits one model's labels across all tasks. A model with a longer DO part labels more tasks as doable by AI.</p></div>
     <div class="panel"><h3>Score gap by industry (title + first 500 characters)</h3>
       <table><thead><tr><th>Industry</th><th>n</th><th id="s4-gap-h"></th><th>Mean size of gap</th></tr></thead><tbody id="s4-ind"></tbody></table>
-      <p class="cap">Gap = first model's score minus second model's score for the same posting. A positive mean gap means the first model scored that industry's postings higher on average. Groups with fewer than 5 postings are not given a number.</p></div>
+      <p class="cap">Gap = first model's score minus second model's score for the same posting. A positive mean gap means the first model scored that industry's postings higher on average. Groups with fewer than 5 postings are not given a number. Groups are small and no significance test was run, so these differences should not be read as real effects.</p></div>
   </div>
+  <div class="takeaway"><span class="tk">Takeaway</span><p id="s4-take"></p></div>
 </section>
 
 <section class="screen" id="scr-5" aria-labelledby="h-5">
@@ -299,19 +312,20 @@ const BODY = `
     <table><thead><tr><th>Model</th><th>Settings compared</th><th>Same score</th><th>Mean change (points)</th></tr></thead><tbody id="s5-cross"></tbody></table>
     <p class="cap">Same score: share of postings where the model gave the identical score under both settings. Mean change: average size of the difference, in points out of 12.</p></div>
   <p class="caveat">Caveat: task lists are extracted separately for each setting, so a change can come from the task list changing as well as from the amount of text. The extractor is the same model as rater A.</p>
+  <div class="takeaway"><span class="tk">Takeaway</span><p id="s5-take"></p></div>
 </section>
 
 <section class="screen" id="scr-6" aria-labelledby="h-6">
   <h2 id="h-6"><span class="step">6</span>Under the hood, and limits</h2>
-  <div class="cols">
-    <div class="panel"><h3>Stored call log (replayed, not live)</h3>
-      <p id="s6-sum"></p>
-      <div class="ticker" id="s6-ticker" aria-live="off"></div>
-      <p class="muted small" id="s6-count"></p>
-      <p id="s6-cost"></p>
-      <p class="cap">Every rating on this page traces to a stored record of the call that produced it. Each line shows when the call was made, what it was for, which text setting it used and which model answered.</p></div>
-    <div class="panel"><h3>Limits</h3><ul class="limits" id="s6-limits"></ul><p class="muted small" id="s6-versions"></p></div>
-  </div>
+  <div class="panel" id="s6-limits-block"><h3>Limits</h3><ul class="limits" id="s6-limits"></ul></div>
+  <div class="panel" id="s6-log-block"><h3>Stored call log (replayed, not live)</h3>
+    <p id="s6-sum"></p>
+    <div class="ticker" id="s6-ticker" aria-live="off"></div>
+    <p class="muted small" id="s6-count"></p>
+    <p id="s6-cost"></p>
+    <p class="cap">Every rating on this page traces to a stored record of the call that produced it. Each line shows when the call was made, what it was for, which text setting it used and which model answered.</p></div>
+  <p class="muted small versions" id="s6-versions"></p>
+  <div class="takeaway"><span class="tk">Takeaway</span><p id="s6-take"></p></div>
 </section>
 </main>
 <nav class="controls" aria-label="Demo controls">
@@ -327,12 +341,75 @@ const BODY = `
 </div>
 `;
 
+// Pure text + timing helpers used by the page script. Self-contained ES5 (no DOM), so
+// tests can evaluate this snippet on its own. Every number is computed in the page
+// from the embedded data (labels, source keys, call records).
+export const PAGE_TEXT_JS = String.raw`
+  var SOURCE_TEXT = {
+    research_import: "from a hand-collected set of company career pages (source research_import)",
+    workday_import: "from Workday job boards (source workday_import)"
+  };
+  var SOURCE_ORDER = ["research_import", "workday_import"];
+  function txtPct(x) { return (typeof x === "number" && isFinite(x)) ? x.toFixed(1) + "%" : "n/a"; }
+  function txt2(x) { return (typeof x === "number" && isFinite(x)) ? x.toFixed(2) : "n/a"; }
+  function txtScore(ls) { var s = 0; for (var i = 0; i < ls.length; i++) { s += ls[i] === "DO" ? 2 : ls[i] === "HELP" ? 1 : 0; } return s; }
+  function txtPoints(g) { return g + (g === 1 ? " point" : " points"); }
+  function txtSameCount(x) { var c = 0; for (var i = 0; i < x.a.length; i++) { if (x.a[i] === x.b[i]) { c++; } } return c; }
+
+  // "N job postings from employer career pages: X from ..., Y from ...". Unknown keys show the raw key.
+  function sourceText(postings) {
+    var counts = Object.create(null), keys = [], i, k;
+    for (i = 0; i < postings.length; i++) {
+      k = String(postings[i].sourceKey);
+      if (!counts[k]) { counts[k] = 0; keys.push(k); }
+      counts[k]++;
+    }
+    var known = SOURCE_ORDER.filter(function (s) { return counts[s] > 0; });
+    var other = keys.filter(function (s) { return SOURCE_ORDER.indexOf(s) < 0; }).sort();
+    var parts = known.concat(other).map(function (s) {
+      return counts[s] + " " + (SOURCE_TEXT[s] || ("from source " + s));
+    });
+    var n = postings.length;
+    return n + (n === 1 ? " job posting" : " job postings") + " from employer career pages" + (parts.length ? ": " + parts.join(", ") : "") + ".";
+  }
+
+  // x = one posting's ratings at one setting: { a: [...], b: [...] }
+  function takeawayS2(x, ra, rb) {
+    var sa = txtScore(x.a), sb = txtScore(x.b);
+    return "On this posting the two models gave the same label to " + txtSameCount(x) + " of 6 tasks. Score gap: " +
+      txtPoints(Math.abs(sa - sb)) + " out of 12 (" + ra.label + " " + sa + ", " + rb.label + " " + sb + ").";
+  }
+  function takeawayS3(x) {
+    return "Score gap: " + txtPoints(Math.abs(txtScore(x.a) - txtScore(x.b))) + " out of 12. The two models gave different labels on " +
+      (6 - txtSameCount(x)) + " of 6 tasks.";
+  }
+  // R = numbers the page recomputed from the embedded labels (keys as in the self-check).
+  function takeawayS4(R) {
+    return "At title + first 500 characters, the two models gave the same label to " + R["title_500.agree"] + " of " +
+      R["title_500.total"] + " tasks (" + txtPct(R["title_500.pctSame"]) + ") and the same total score to " +
+      R["title_500.equalTotals"] + " of " + R.n + " postings.";
+  }
+  function takeawayS5(R) {
+    var names = [["title", "title only"], ["title_500", "title + first 500 characters"], ["full", "full text"]];
+    return "Same label, by setting: " + names.map(function (b) {
+      return b[1] + " " + txtPct(R[b[0] + ".pctSame"]) + " (Cohen's kappa " + txt2(R[b[0] + ".kappa"]) + ")";
+    }).join("; ") + ".";
+  }
+  function takeawayS6(nCalls) {
+    return nCalls + (nCalls === 1 ? " stored call record is" : " stored call records are") + " linked to the ratings on this page.";
+  }
+  // Screen 5 auto-play: three equal parts of the screen's time, title -> title_500 -> full.
+  function s5BasisAt(t, dur) {
+    var order = ["title", "title_500", "full"];
+    var i = Math.floor(t / (dur / 3));
+    return order[Math.max(0, Math.min(2, i))];
+  }
+`;
+
 // Page script. Plain ES5-style JS, no template literals. Inserts all data text with
 // textContent only (never innerHTML/eval). Recomputes every headline number from the
 // embedded labels with its own code and compares with the build-time numbers.
-export const PAGE_JS = String.raw`
-(function () {
-  "use strict";
+export const PAGE_JS = "\n(function () {\n  \"use strict\";\n" + PAGE_TEXT_JS + String.raw`
   var LABELS = ["DO", "HELP", "NONE"];
   var BASES = ["title", "title_500", "full"];
   var BASIS_NAME = { title: "Title only", title_500: "Title + first 500 characters", full: "Full text" };
@@ -469,6 +546,7 @@ export const PAGE_JS = String.raw`
     if (D.meta.n !== D.postings.length) { probs.push("posting count does not match"); }
     D.postings.forEach(function (p) {
       if (typeof p.text500 !== "string" || p.text500.length > 500) { probs.push("posting " + p.id + ": text longer than 500 characters"); }
+      if (typeof p.sourceKey !== "string") { probs.push("posting " + p.id + ": no source key"); }
       BASES.forEach(function (b) {
         var x = p.bases && p.bases[b];
         if (!x) { probs.push("posting " + p.id + ": no " + b + " ratings"); return; }
@@ -512,7 +590,7 @@ export const PAGE_JS = String.raw`
   }
 
   // ── state ────────────────────────────────────────────────────────────────
-  var D = null, byId = {}, RA = null, RB = null;
+  var D = null, R = null, byId = {}, RA = null, RB = null, barLabels = [];
   var visible = [], cur = 0, playing = true, rec = false, animT = 0, autoT = 0;
   var s2Rows = [], s2Sel = -1, s2Manual = false, s4Shown = -1, s5Manual = false, s6Shown = -1;
 
@@ -542,7 +620,7 @@ export const PAGE_JS = String.raw`
     var n = D.meta.n, setup = $("s1-setup");
     clear(setup);
     [
-      n + " job postings from company career pages.",
+      sourceText(D.postings),
       "Two AI models: " + RA.label + " (" + RA.model + ") and " + RB.label + " (" + RB.model + ").",
       "For each posting, " + RA.label + " first writes a list of six tasks the job involves. Both models then rate the same six tasks.",
       "Each task gets one label: DO, HELP or NONE.",
@@ -580,6 +658,7 @@ export const PAGE_JS = String.raw`
     var sc = $("s2-scores"); clear(sc);
     sc.appendChild(scoreBox("a", RA, x.a, x.scoreA));
     sc.appendChild(scoreBox("b", RB, x.b, x.scoreB));
+    $("s2-take").textContent = takeawayS2(x, RA, RB);
     selectTask(-1, false);
   }
   function selectTask(i, manual) {
@@ -626,17 +705,32 @@ export const PAGE_JS = String.raw`
     var g = Math.abs(x.scoreA - x.scoreB);
     $("s3-gap").textContent = "Gap: " + g + " points out of 12. Different labels on " + diffs + " of 6 tasks.";
     var ties = D.postings.filter(function (q) { return Math.abs(q.bases.title_500.scoreA - q.bases.title_500.scoreB) === g; }).length;
+    $("s3-take").textContent = takeawayS3(x);
     $("s3-tie").textContent = ties > 1 ? ties + " postings share this gap. The one with the lowest posting id is shown." : "";
   }
 
   // ── screen 4 ─────────────────────────────────────────────────────────────
+  // A bar label that does not fit inside its segment is hidden, not clipped
+  // (the same percentages are in the text line under each bar).
+  function fitBarLabels() {
+    barLabels.forEach(function (x) {
+      x[1].hidden = false;
+      var need = x[1].offsetWidth, have = x[0].clientWidth;
+      if (isNum(need) && isNum(have) && have > 0 && need + 4 > have) { x[1].hidden = true; }
+    });
+  }
   function bars(box, sA, sB) {
-    clear(box);
+    clear(box); barLabels = [];
     [[RA, sA], [RB, sB]].forEach(function (pr) {
       var wrap = el("div", "barrow"), bar = el("div", "bar");
       wrap.appendChild(el("div", "barname", pr[0].label));
       LABELS.forEach(function (k) {
-        var v = pr[1][k], seg = el("div", "seg seg-" + k, v >= 0.12 ? k + " " + Math.round(v * 100) + "%" : "");
+        var v = pr[1][k], seg = el("div", "seg seg-" + k);
+        if (v >= 0.12) {
+          var lab = el("span", "seglab", k + " " + Math.round(v * 100) + "%");
+          seg.appendChild(lab);
+          barLabels.push([seg, lab]);
+        }
         seg.style.width = (v * 100) + "%";
         seg.title = k + ": " + pct(v * 100);
         bar.appendChild(seg);
@@ -659,6 +753,7 @@ export const PAGE_JS = String.raw`
       else { tr.appendChild(el("td", null, signed(r.meanGap))); tr.appendChild(el("td", null, f2(r.meanAbsGap))); }
       tb.appendChild(tr);
     });
+    $("s4-take").textContent = takeawayS4(R);
     s4Shown = -1;
   }
   function animS4(t) {
@@ -743,10 +838,11 @@ export const PAGE_JS = String.raw`
       tr.appendChild(el("td", null, f2(c.meanAbsDiff)));
       tb.appendChild(tr);
     });
+    $("s5-take").textContent = takeawayS5(R);
   }
   function autoS5(t) {
     if (s5Manual) { return; }
-    var want = BASES[Math.min(2, Math.floor(t / 13))];
+    var want = s5BasisAt(t, DURATIONS[4]);
     if ($("s5-btn-" + want).getAttribute("aria-pressed") !== "true") { setBasis(want, false); }
   }
 
@@ -768,6 +864,7 @@ export const PAGE_JS = String.raw`
       t = "Cost was recorded for " + c.callsWithCost + " of the " + c.callsLinked + " linked calls; those add up to US$" + c.sumUsd.toFixed(4) + ". The cost of the other calls is not known.";
     }
     $("s6-cost").textContent = t;
+    $("s6-take").textContent = takeawayS6(calls.length);
     var ul = $("s6-limits"); clear(ul);
     [
       "Pilot of " + D.meta.n + " postings.",
@@ -775,7 +872,7 @@ export const PAGE_JS = String.raw`
       "Both models were run with reasoning turned off.",
       "The model that writes the task list (" + RA.model + ") is the same model as rater A (" + RA.label + ").",
       "Task lists differ between the three text settings, because they are extracted separately for each setting.",
-      "The sample is stratified from company career-page postings. It is not a random sample of all jobs.",
+      "The sample is stratified from employer career-page postings (sources on screen 1). It is not a random sample of all jobs.",
       "The " + D.meta.excludedPilot + " earlier pilot postings (single employer) are excluded.",
       D.meta.droppedIncomplete + " postings were dropped because a task list or rating was missing.",
       "Each model rated each task list once. Repeat ratings are not shown."
@@ -801,7 +898,7 @@ export const PAGE_JS = String.raw`
     { id: "scr-1" },
     { id: "scr-2", enter: function () { s2Manual = false; selectTask(-1, false); }, auto: autoS2 },
     { id: "scr-3" },
-    { id: "scr-4", enter: function () { s4Shown = -1; }, anim: animS4 },
+    { id: "scr-4", enter: function () { s4Shown = -1; fitBarLabels(); }, anim: animS4 },
     { id: "scr-5", enter: function () { s5Manual = false; setBasis("title", false); }, auto: autoS5 },
     { id: "scr-6", enter: function () { s6Shown = -1; }, anim: animS6 }
   ];
@@ -870,7 +967,11 @@ export const PAGE_JS = String.raw`
       setPlaying(false);
       s6Shown = -1;
       var s = visible[cur]; if (s.anim) { s.anim(animT); }
+      if (s.id === "scr-4") { fitBarLabels(); }
     });
+    if (typeof window !== "undefined" && window.addEventListener) {
+      window.addEventListener("resize", function () { if (visible[cur] && visible[cur].id === "scr-4") { fitBarLabels(); } });
+    }
     $("s4-replay").addEventListener("click", function () { animT = 0; s4Shown = -1; animS4(0); });
     document.addEventListener("keydown", function (e) {
       if (e.altKey || e.ctrlKey || e.metaKey) { return; }
@@ -890,6 +991,7 @@ export const PAGE_JS = String.raw`
   D.postings.forEach(function (p) { byId[p.id] = p; });
   $("foot-built").textContent = "Replay of stored ratings. Built " + when(D.meta.builtAt) + ".";
   try {
+    R = recompute(D);
     if (D.postings.length === 0) {
       visible = [SCREENS[0]];
       renderS1();
@@ -981,6 +1083,9 @@ async function main(): Promise<number> {
     console.log(`Dropped (incomplete): ${dropped.length}`);
     for (const d of dropped) console.log(`  posting ${d.id}: ${d.reason}`);
     console.log(`Included: ${data.meta.n}`);
+    const bySource = new Map<string, number>();
+    for (const p of data.postings) bySource.set(p.sourceKey, (bySource.get(p.sourceKey) ?? 0) + 1);
+    console.log(`Included by source_key: ${[...bySource].map(([k, c]) => `${k} ${c}`).join(", ") || "none"}`);
     console.log(`Call records linked: ${data.cost.callsLinked}, found: ${data.cost.callsFound}, with cost: ${data.cost.callsWithCost}`);
     console.log(`Biggest-gap posting id: ${data.metrics.biggestId}; median-gap posting id: ${data.metrics.medianId}`);
     console.log(`Wrote ${outPath} (${Buffer.byteLength(html, "utf8")} bytes)`);

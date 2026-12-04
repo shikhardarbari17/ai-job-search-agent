@@ -25,6 +25,7 @@ export interface DemoPostingRow {
   employer: string;
   employer_industry: string | null;
   description_text: string;
+  source_key: string;
 }
 export interface DemoTaskSetRow {
   id: number | string;
@@ -75,6 +76,7 @@ export interface DemoPosting {
   title: string;
   employer: string;
   industry: string | null;
+  sourceKey: string;
   text500: string;
   bases: Record<InputBasis, BasisRatings>;
 }
@@ -496,6 +498,7 @@ export function selectPostings(
       title: String(prow.title ?? ""),
       employer: String(prow.employer ?? ""),
       industry: industry === "" ? null : industry,
+      sourceKey: String(prow.source_key ?? ""),
       text500: cleanDesc(String(prow.description_text ?? "")).slice(0, TEXT_CHARS),
       bases,
     });
